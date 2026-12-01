@@ -1,0 +1,22 @@
+# private / Testdaten
+*.one
+*.onetoc2
+*_export/
+
+# Build
+.build-venv/
+build/work/
+build/dist/
+build/dist-setup/
+build/app.zip
+build/icon.ico
+build/icon.png
+build/*.spec
+*.exe
+
+# Python
+__pycache__/
+*.pyc
+
+# lokal
+.claude/
