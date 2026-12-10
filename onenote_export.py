@@ -12,8 +12,9 @@ Ergebnis (neben der .one-Datei):  <Name>_export/
   bilder/         Alle Bilder ohne Duplikate; Ausdrucke scharf aus dem Original-PDF neu gerendert
   handschrift/    Handschrift (Ink) je Seite als SVG
   anhaenge/       Eingebettete Dateien / Original-PDFs der Ausdrucke
-  fuer_claude/    Token-sparsame Leseversion fuer Claude (Text je Seite + Handschrift-Ausschnitte)
+  for_claude/     Token-sparsame Leseversion fuer Claude (Text je Seite + Handschrift-Ausschnitte)
   daten.json      Strukturierte Rohdaten (maschinenlesbar)
+Ordnernamen in der Sprache des Nutzers (de: seiten/bilder/handschrift/anhänge, en: pages/images/handwriting/attachments).
 Nur Python-Standardbibliothek noetig.
 """
 import hashlib
@@ -29,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from onestore import OneStore, ExtGUID, PropertySet  # noqa: E402
-from i18n import t, lang  # noqa: E402
+from i18n import t, lang, d, OLD_DIRS  # noqa: E402
 
 PX = 48.0            # Pixel pro OneNote-Einheit (1/2 Zoll) bei 96 dpi
 HIMETRIC = 1270.0    # HIMETRIC (1/100 mm) pro 1/2 Zoll
@@ -395,6 +396,8 @@ def paragraph_segments(sp, rt):
         rd = rdata[r].props if r < len(rdata) and isinstance(rdata[r], PropertySet) else {}
         run_styles.append((st, rd))
 
+    has_link_flags = any(st.get("Hyperlink") for st, _ in run_styles)
+
     def is_math(r):
         st, rd = run_styles[min(r, len(run_styles) - 1)]
         return bool(st.get("MathFormatting")) or "0x1400344F" in rd
@@ -438,9 +441,12 @@ def paragraph_segments(sp, rt):
         if st.get("Hyperlink") and link_url:
             url = link_url
         elif not st.get("Hyperlink"):
-            if link_url and not url and s.strip():
+            # Ohne Hyperlink-Markierung im Absatz gilt der Link fuer das naechste sichtbare Textstueck,
+            # sonst nur fuer markierte Stuecke. Danach endet er.
+            if link_url and not url and s.strip() and not has_link_flags:
                 url = link_url
-            link_url = None if not st.get("Hyperlink") and s.strip() else link_url
+            if s.strip():
+                link_url = None
         if st.get("Hidden"):
             i = j
             continue
@@ -627,10 +633,20 @@ def image_info(ctx, im):
     sp = ctx.sp
     ctx.img_counter += 1
     fname = u16(im.get("ImageFilename"))
-    pc = sp.get(im.get("PictureContainer")) or sp.get(im.get("WebPictureContainer14"))
+    pc = sp.get(im.get("PictureContainer"))
+    wpc = sp.get(im.get("WebPictureContainer14"))
+    pick = pc or wpc
+    if pc is not None and wpc is not None:
+        pc_ext = ctx.media.probe_ext(pc)
+        wpc_ext = ctx.media.probe_ext(wpc)
+        if pc_ext not in (IMAGE_EXT | {".emf", ".wmf"}) and wpc_ext in (IMAGE_EXT | {".emf", ".wmf"}):
+            pick = wpc
+            ctx.media.mark_used(pc)
+        else:
+            ctx.media.mark_used(wpc)
     media = None
-    if pc is not None and pc.file_ref:
-        media = ctx.media.add(pc, "bild", ctx.page_no, fname or "Bild", pc.ext)
+    if pick is not None and pick.file_ref:
+        media = ctx.media.add(pick, "bild", ctx.page_no, fname or t("c_image"), pick.ext)
     src_pdf = None
     po = sp.get(im.get("0x200035C1"))
     if po is not None and po.file_ref:
@@ -819,6 +835,23 @@ class Media:
         import uuid
         return uuid.UUID(m.group(1))
 
+    def mark_used(self, obj):
+        if obj is not None and getattr(obj, "file_ref", None):
+            g = self._guid(obj.file_ref)
+            if g is not None:
+                self.used_guids.add(g)
+
+    def probe_ext(self, obj):
+        if obj is None or not getattr(obj, "file_ref", None):
+            return None
+        g = self._guid(obj.file_ref)
+        if g is None or g not in self.store.file_data:
+            return None
+        data = self.store.file_bytes(g)
+        if not data:
+            return ""
+        return sniff_ext(data, (obj.ext or "").lower())
+
     def add(self, obj, kind, page_no, name, ext):
         g = self._guid(obj.file_ref)
         if g is None or g not in self.store.file_data:
@@ -843,7 +876,7 @@ class Media:
             return info
         real_ext = sniff_ext(data, (ext or "").lower())
         stem = os.path.splitext(name)[0] if name else kind
-        folder = "bilder" if kind == "bild" else ("anhaenge" if kind == "anhang" else "bilder/nicht_auf_seiten")
+        folder = d("images") if kind == "bild" else (d("attachments") if kind == "anhang" else d("unused"))
         if kind == "anhang":
             fname = safe_name(stem, 80) + real_ext
         else:
@@ -1161,20 +1194,21 @@ def html_image_inline(b, pad=""):
     if not m or m.get("missing"):
         if b.get("w") and b.get("h"):
             pad = (pad[:-1] + ";" if pad else ' style="') + 'width:%dpx;min-height:%dpx"' % (b["w"] * PX, b["h"] * PX)
-        return '<div%s class="missing">[Bild: %s – Bilddaten fehlen in der .one-Datei]%s</div>%s' % (
-            pad, h(b.get("filename")), ("<br><small>Text im Bild: %s</small>" % h(b["ocr"][:300])) if b.get("ocr") else "", extra)
+        return '<div%s class="missing">[%s – %s]%s</div>%s' % (
+            pad, h(b.get("filename") or "Bild"), t("h_missing"),
+            ("<br><small>%s%s</small>" % (t("h_img_textin"), h(b["ocr"][:300]))) if b.get("ocr") else "", extra)
     w = ' width="%d"' % int(b["w"] * PX) if b.get("w") else ""
     if m["is_image"]:
         return '<div%s><img src="%s"%s loading="lazy" alt="%s" title="%s"></div>%s' % (
             pad, h(m["path"]), w, h(b.get("alt") or b.get("filename")), h(b.get("filename")), extra)
-    return '<div%s class="missing"><a href="%s">%s (%s, im Browser nicht darstellbar)</a></div>%s' % (
-        pad, h(m["path"]), h(b.get("filename") or m["path"]), m["ext"], extra)
+    return '<div%s class="missing"><a href="%s">%s (%s, %s)</a></div>%s' % (
+        pad, h(m["path"]), h(b.get("filename") or m["path"]), m["ext"], t("h_nobrowser"), extra)
 
 
 def html_file(b, pad=""):
     if b.get("media"):
         return '<div%s class="file">📎 <a href="%s">%s</a></div>' % (pad, h(b["media"]["path"]), h(b["name"]))
-    return '<div%s class="file">📎 %s (nicht in der Datei enthalten)</div>' % (pad, h(b["name"]))
+    return '<div%s class="file">📎 %s (%s)</div>' % (pad, h(b["name"]), t("h_filemissing"))
 
 
 def page_extent(pg):
@@ -1208,9 +1242,12 @@ def page_layout_html(pg):
             if m and m.get("is_image"):
                 parts.append('<img class="abs%s" style="left:%dpx;top:%dpx;%s" src="%s" loading="lazy" title="%s">' % (
                     " bg" if el.get("background") else "", x, y, size, h(m["path"]), h(el.get("filename"))))
+            elif m and not m.get("missing"):
+                parts.append('<div class="abs missing" style="left:%dpx;top:%dpx;%s"><a href="%s">%s (%s, %s)</a></div>' % (
+                    x, y, size, h(m["path"]), h(el.get("filename") or m["path"]), h(m["ext"]), t("h_nobrowser")))
             else:
-                parts.append('<div class="abs missing" style="left:%dpx;top:%dpx;%s">%s – ' + t("h_missing") + '</div>' % (
-                    x, y, size, h(el.get("filename") or "Bild")))
+                parts.append('<div class="abs missing" style="left:%dpx;top:%dpx;%s">%s – %s</div>' % (
+                    x, y, size, h(el.get("filename") or "Bild"), t("h_missing")))
             if el.get("video"):
                 parts.append('<div class="abs cap" style="left:%dpx;top:%dpx">🎬 <a href="%s" target="_blank">Video</a></div>' % (
                     x, y + hh + 2, h(el["video"])))
@@ -1261,7 +1298,7 @@ HTML_HEAD = """<!DOCTYPE html>
 <style>
 :root{--side:290px}
 *{box-sizing:border-box}
-body{margin:0;font-family:Segoe UI,Calibri,Arial,sans-serif;background:#eceff3;color:#1d1d1f}
+body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,"Helvetica Neue",Ubuntu,Arial,sans-serif;background:#eceff3;color:#1d1d1f}
 #side{position:fixed;left:0;top:0;bottom:0;width:var(--side);overflow:auto;background:#fff;border-right:1px solid #d5d9e0;padding:14px 10px}
 #side h1{font-size:17px;margin:0 6px 4px}
 #side .sub{font-size:12px;color:#666;margin:0 6px 10px}
@@ -1441,10 +1478,73 @@ def iter_images(elements):
 PNG_END = b"IEND\xaeB`\x82"   # vollstaendig geschriebenes PNG
 
 
+def _finish_sharpen(jobs, out_dir, done, total, log):
+    # gleiche PDF-Seite mehrfach ausgedruckt -> nach dem Rendern identisch -> nur einmal behalten
+    seen = {}
+    for items in jobs.values():
+        for mp, (no, w, m) in items.items():
+            if not m.get("hires"):
+                continue
+            full = os.path.join(out_dir, m["path"])
+            with open(full, "rb") as fh:
+                sha = hashlib.sha256(fh.read()).hexdigest()
+            if sha in seen and seen[sha]["path"] != m["path"]:
+                os.remove(full)
+                m["path"] = seen[sha]["path"]
+                done -= 1
+            else:
+                seen[sha] = m
+            m["sha256"] = sha
+    if done:
+        if lang() == "de":
+            log("Ausdrucke aus den Original-PDFs neu gerendert (scharf): %d" % done +
+                ("" if done >= total else " von %d (Zeitlimit; Rest in OneNote-Qualität)" % total))
+        else:
+            log("Printouts re-rendered from the original PDFs (sharp): %d" % done +
+                ("" if done >= total else " of %d (time limit; rest in OneNote quality)" % total))
+    return done
+
+
+def _sharpen_pdfium(jobs, out_dir, log, pdfium):
+    """Rendert Ausdruck-Seiten mit pypdfium2 (Windows, macOS, Linux)."""
+    import time as _time
+    deadline = _time.time() + 60
+    total = sum(len(v) for v in jobs.values())
+    done = 0
+    for pdf_path, items in jobs.items():
+        if _time.time() > deadline:
+            break
+        try:
+            doc = pdfium.PdfDocument(os.path.join(out_dir, pdf_path))
+        except Exception:
+            continue
+        try:
+            for mp, (no, w, m) in items.items():
+                if _time.time() > deadline:
+                    break
+                if not 1 <= no <= len(doc):
+                    continue
+                try:
+                    page = doc[no - 1]
+                    pw, ph = page.get_size()
+                    img = page.render(scale=w / pw).to_pil()
+                    page.close()
+                except Exception:
+                    continue
+                ow, oh = m["dims"]
+                if abs(img.height / img.width - oh / ow) > 0.02:     # gleiches Seitenverhaeltnis?
+                    continue
+                img.convert("RGB").save(os.path.join(out_dir, m["path"]), "PNG", compress_level=6)
+                m.update(dims=[img.width, img.height], size=os.path.getsize(os.path.join(out_dir, m["path"])),
+                         hires=True, lowres_dims=[ow, oh])
+                done += 1
+        finally:
+            doc.close()
+    return _finish_sharpen(jobs, out_dir, done, total, log)
+
+
 def sharpen_printouts(pages, out_dir, log, factor=2.5, max_w=4200):
     """Ersetzt Ausdruck-Bilder durch hochaufloesende Renderings der Original-PDF-Seiten."""
-    if os.name != "nt":
-        return 0
     import subprocess
     import tempfile
     jobs = {}   # pdf -> {media_path: (seite, breite, media)}
@@ -1456,6 +1556,13 @@ def sharpen_printouts(pages, out_dir, log, factor=2.5, max_w=4200):
             w = min(max_w, int(m["dims"][0] * factor))
             jobs.setdefault(pdf["path"], {})[m["path"]] = (no, w, m)
     if not jobs:
+        return 0
+    try:
+        import pypdfium2 as pdfium          # in den Installern enthalten: auf allen Systemen nutzbar
+        return _sharpen_pdfium(jobs, out_dir, log, pdfium)
+    except ImportError:
+        pass
+    if os.name != "nt":                     # ohne pypdfium2 nur unter Windows (eingebaute PDF-Engine)
         return 0
     tmp = tempfile.mkdtemp(prefix="onenote_render_")
     script = os.path.join(tmp, "render.ps1")
@@ -1515,32 +1622,9 @@ def sharpen_printouts(pages, out_dir, log, factor=2.5, max_w=4200):
     missing = run_round(chunks, 0)
     if missing and _time.time() < deadline - 10:   # ein Neuversuch fuer haengengebliebene Seiten
         missing = run_round([(pp, it) for pp, it in missing.items()], 1)
-    # gleiche PDF-Seite mehrfach ausgedruckt -> nach dem Rendern identisch -> nur einmal behalten
-    seen = {}
-    for items in jobs.values():
-        for mp, (no, w, m) in items.items():
-            if not m.get("hires"):
-                continue
-            full = os.path.join(out_dir, m["path"])
-            with open(full, "rb") as fh:
-                sha = hashlib.sha256(fh.read()).hexdigest()
-            if sha in seen and seen[sha]["path"] != m["path"]:
-                os.remove(full)
-                m["path"] = seen[sha]["path"]
-                done -= 1
-            else:
-                seen[sha] = m
-            m["sha256"] = sha
     import shutil
     shutil.rmtree(tmp, ignore_errors=True)
-    if done:
-        if lang() == "de":
-            log("Ausdrucke aus den Original-PDFs neu gerendert (scharf): %d" % done +
-                ("" if done >= total else " von %d (Zeitlimit; Rest in OneNote-Qualität)" % total))
-        else:
-            log("Printouts re-rendered from the original PDFs (sharp): %d" % done +
-                ("" if done >= total else " of %d (time limit; rest in OneNote quality)" % total))
-    return done
+    return _finish_sharpen(jobs, out_dir, done, total, log)
 
 
 # ============================================================ Hauptablauf
@@ -1564,7 +1648,10 @@ def section_pages(store):
     return order
 
 
-def export(one_path, out_dir=None, log=print):
+VERSION = "1.1"
+
+
+def export(one_path, out_dir=None, log=print, claude=True):
     t0 = time.time()
     one_path = os.path.abspath(one_path)
     section = os.path.splitext(os.path.basename(one_path))[0]
@@ -1572,7 +1659,7 @@ def export(one_path, out_dir=None, log=print):
         out_dir = os.path.join(os.path.dirname(one_path), safe_name(section, 80) + "_export")
     if os.path.isdir(out_dir):
         import shutil
-        for sub in ("bilder", "anhaenge", "handschrift", "seiten"):
+        for sub in OLD_DIRS:
             shutil.rmtree(os.path.join(out_dir, sub), ignore_errors=True)
     os.makedirs(out_dir, exist_ok=True)
     log(("Lese %s ..." if lang() == "de" else "Reading %s ...") % one_path)
@@ -1596,15 +1683,15 @@ def export(one_path, out_dir=None, log=print):
     orphans, small = media.orphans()
     media.convert_vector()
     nhires = sharpen_printouts(pages, out_dir, log)
-    os.makedirs(os.path.join(out_dir, "seiten"), exist_ok=True)
-    os.makedirs(os.path.join(out_dir, "handschrift"), exist_ok=True)
+    os.makedirs(os.path.join(out_dir, d("pages")), exist_ok=True)
+    os.makedirs(os.path.join(out_dir, d("handwriting")), exist_ok=True)
     nstrokes = 0
     for pg in pages:
         base = "%02d_%s" % (pg["no"], safe_name(pg["title"], 50))
-        pg["html"] = "seiten/" + base + ".html"
+        pg["html"] = d("pages") + "/" + base + ".html"
         pg["extent"] = page_extent(pg)
         if pg.get("strokes"):
-            pg["ink_svg"] = "handschrift/" + base + ".svg"
+            pg["ink_svg"] = d("handwriting") + "/" + base + ".svg"
             write_ink_svg(os.path.join(out_dir, pg["ink_svg"]), pg["strokes"], *pg["extent"])
             nstrokes += len(pg["strokes"])
     PAGE_INDEX.clear()
@@ -1620,8 +1707,12 @@ def export(one_path, out_dir=None, log=print):
                         pages[k - 1] if k else None, pages[k + 1] if k + 1 < len(pages) else None)
     # Leseversion fuer Claude (kompakter Text + Handschrift-Ausschnitte)
     try:
-        import claude_view
-        claude_view.write_claude(sys.modules[__name__], pages, out_dir, section, log)
+        if claude:
+            import claude_view
+            claude_view.write_claude(sys.modules[__name__], pages, out_dir, section, log)
+        else:
+            import shutil
+            shutil.rmtree(os.path.join(out_dir, d("claude")), ignore_errors=True)
     except Exception as e:  # darf den Export nie verhindern
         import traceback
         errors.append("Claude-Leseversion: %s\n%s" % (e, traceback.format_exc()))
@@ -1634,10 +1725,13 @@ def export(one_path, out_dir=None, log=print):
         return str(o)
     jpages = []
     for pg in pages:
-        d = {k: v for k, v in pg.items() if k not in ("strokes", "ink_words")}
-        d["stroke_count"] = len(pg.get("strokes") or [])
-        jpages.append(d)
-    with open(os.path.join(out_dir, "daten.json"), "w", encoding="utf-8") as fh:
+        pd = {k: v for k, v in pg.items() if k not in ("strokes", "ink_words")}
+        pd["stroke_count"] = len(pg.get("strokes") or [])
+        jpages.append(pd)
+    for old in ("daten.json", "data.json"):
+        if os.path.exists(os.path.join(out_dir, old)):
+            os.remove(os.path.join(out_dir, old))
+    with open(os.path.join(out_dir, d("data")), "w", encoding="utf-8") as fh:
         json.dump(dict(section=section, source=one_path, pages=jpages, orphans=orphans,
                        warnings=store.warnings + errors), fh, ensure_ascii=False, indent=1, default=js)
     dt = time.time() - t0
@@ -1666,6 +1760,11 @@ def run_gui(preset=None):
 
 
 def main():
+    if "--version" in sys.argv:
+        # fuer automatische Tests: prueft, dass alle Module im Paket enthalten sind
+        import claude_view, gui, i18n, osutil  # noqa: F401
+        print("OneNote-Export", VERSION)
+        return
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     if not args or "--gui" in sys.argv:
         try:
@@ -1673,10 +1772,11 @@ def main():
         except ImportError:
             print("Benutzung: python onenote_export.py Datei.one [Zielordner]")
         return
-    res = export(args[0], args[1] if len(args) > 1 else None)
+    res = export(args[0], args[1] if len(args) > 1 else None, claude="--no-claude" not in sys.argv)
     if "--open" in sys.argv:
         try:
-            os.startfile(os.path.join(res["out_dir"], "index.html"))
+            from osutil import open_path
+            open_path(os.path.join(res["out_dir"], "index.html"))
         except Exception:
             pass
 

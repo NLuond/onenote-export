@@ -8,6 +8,7 @@ import sys
 import threading
 
 from i18n import t
+from osutil import open_path, show_folder
 t_ = t
 
 ACCENT = "#5B4FE5"
@@ -50,7 +51,8 @@ def run_gui(export, safe_name, preset=None):
     root.title("OneNote-Export")
     root.configure(bg=BG)
     try:
-        scale = root.winfo_fpixels("1i") / 96.0
+        # macOS rechnet in Punkten (72 dpi) und skaliert selbst -> dort nicht verkleinern
+        scale = root.winfo_fpixels("1i") / 96.0 if sys.platform == "win32" else max(1.0, root.winfo_fpixels("1i") / 96.0)
     except Exception:
         scale = 1.0
 
@@ -58,8 +60,16 @@ def run_gui(export, safe_name, preset=None):
         return int(round(v * scale))
 
     fams = set(tkfont.families())
-    base = "Segoe UI Variable Text" if "Segoe UI Variable Text" in fams else ("Segoe UI" if "Segoe UI" in fams else "TkDefaultFont")
-    disp = "Segoe UI Variable Display" if "Segoe UI Variable Display" in fams else base
+    def first(*names):
+        for n in names:
+            if n in fams:
+                return n
+        return "TkDefaultFont"
+    base = first("Segoe UI Variable Text", "Segoe UI", "SF Pro Text", ".AppleSystemUIFont", "Helvetica Neue",
+                 "Inter", "Ubuntu", "Cantarell", "Noto Sans", "DejaVu Sans")
+    disp = first("Segoe UI Variable Display", "SF Pro Display", ".AppleSystemUIFont", "Helvetica Neue") if base != "TkDefaultFont" else base
+    if disp == "TkDefaultFont":
+        disp = base
     F_TITLE = (disp, 17, "bold")
     F_SUB = (base, 10)
     F_CAP = (base, 8, "bold")
@@ -68,7 +78,7 @@ def run_gui(export, safe_name, preset=None):
     F_LINK = (base, 10)
     F_STAT_N = (disp, 16, "bold")
     F_STAT_L = (base, 9)
-    F_MONO = ("Cascadia Mono" if "Cascadia Mono" in fams else "Consolas", 9)
+    F_MONO = (first("Cascadia Mono", "Consolas", "SF Mono", "Menlo", "Ubuntu Mono", "DejaVu Sans Mono"), 9)
 
     W = S(640)
     root.minsize(W, 10)
@@ -192,29 +202,36 @@ def run_gui(export, safe_name, preset=None):
             refresh()
 
     # ---------- Optionen + Hauptknopf
-    opt = tk.Frame(outer, bg=BG)
-    opt.pack(fill="x", pady=(S(14), 0))
-    v_open = tk.BooleanVar(value=True)
-    box = tk.Canvas(opt, width=S(20), height=S(20), bg=BG, highlightthickness=0, cursor="hand2")
-    box.pack(side="left")
-    chk = tk.Label(opt, text=t("open_after"), font=F_SUB, bg=BG, fg=TEXT, cursor="hand2", padx=S(8))
-    chk.pack(side="left")
+    def checkbox(parent, text, var, top):
+        row = tk.Frame(parent, bg=BG)
+        row.pack(fill="x", pady=(top, 0))
+        box = tk.Canvas(row, width=S(20), height=S(20), bg=BG, highlightthickness=0, cursor="hand2")
+        box.pack(side="left")
+        lbl = tk.Label(row, text=text, font=F_SUB, bg=BG, fg=TEXT, cursor="hand2", padx=S(8))
+        lbl.pack(side="left")
 
-    def draw_box():
-        box.delete("all")
-        if v_open.get():
-            _round_rect(box, 1, 1, S(19), S(19), S(5), fill=ACCENT, outline="")
-            box.create_line(S(5), S(10), S(8.5), S(13.5), S(15), S(6.5), fill="white", width=max(2, S(2)),
-                            capstyle="round", joinstyle="round")
-        else:
-            _round_rect(box, 1, 1, S(19), S(19), S(5), fill=CARD, outline="#B9BDC9")
+        def draw_box():
+            box.delete("all")
+            if var.get():
+                _round_rect(box, 1, 1, S(19), S(19), S(5), fill=ACCENT, outline="")
+                box.create_line(S(5), S(10), S(8.5), S(13.5), S(15), S(6.5), fill="white", width=max(2, S(2)),
+                                capstyle="round", joinstyle="round")
+            else:
+                _round_rect(box, 1, 1, S(19), S(19), S(5), fill=CARD, outline="#B9BDC9")
 
-    def toggle(_=None):
-        v_open.set(not v_open.get())
+        def toggle(_=None):
+            var.set(not var.get())
+            draw_box()
+        box.bind("<Button-1>", toggle)
+        lbl.bind("<Button-1>", toggle)
         draw_box()
-    box.bind("<Button-1>", toggle)
-    chk.bind("<Button-1>", toggle)
-    draw_box()
+
+    opt = tk.Frame(outer, bg=BG)
+    opt.pack(fill="x", pady=(S(10), 0))
+    v_open = tk.BooleanVar(value=True)
+    v_claude = tk.BooleanVar(value=True)
+    checkbox(opt, t("opt_claude"), v_claude, S(4))
+    checkbox(opt, t("open_after"), v_open, S(8))
 
     btn = tk.Canvas(outer, height=S(48), bg=BG, highlightthickness=0, cursor="hand2")
     btn.pack(fill="x", pady=(S(14), 0))
@@ -305,12 +322,12 @@ def run_gui(export, safe_name, preset=None):
     def open_result():
         r = state["result"]
         if r:
-            os.startfile(os.path.join(r["out_dir"], "index.html"))
+            open_path(os.path.join(r["out_dir"], "index.html"))
 
     def show_folder():
         r = state["result"]
         if r:
-            subprocess.Popen(["explorer", r["out_dir"]])
+            show_folder(r["out_dir"])
     action(acts, t("btn_open"), open_result)
     action(acts, t("btn_folder"), show_folder)
 
@@ -333,9 +350,9 @@ def run_gui(export, safe_name, preset=None):
     def log(msg):
         q.put(("log", msg))
 
-    def worker(f, out):
+    def worker(f, out, claude=True):
         try:
-            q.put(("done", export(f, out, log=log)))
+            q.put(("done", export(f, out, log=log, claude=claude)))
         except BaseException as e:      # auch SystemExit (z. B. kennwortgeschuetzt)
             q.put(("error", str(e) or e.__class__.__name__))
 
@@ -408,7 +425,7 @@ def run_gui(export, safe_name, preset=None):
         show("prog")
         anim["on"] = True
         animate()
-        threading.Thread(target=worker, args=(f, target()), daemon=True).start()
+        threading.Thread(target=worker, args=(f, target(), v_claude.get()), daemon=True).start()
 
     refresh()
     show("form")

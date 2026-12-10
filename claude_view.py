@@ -2,15 +2,18 @@
 claude_view.py - Leseversion fuer Claude (token-sparsam).
 
 Erzeugt im Export-Ordner:
-  fuer_claude/00_UEBERSICHT.md   Seitenliste + kurze Leseanleitung
-  fuer_claude/Sxx_<Titel>.md     kompakter Text je Seite (Formeln als LaTeX, Tabellen, OCR der Ausdrucke)
-  fuer_claude/alles.md           alle Seiten in einer Datei
-  fuer_claude/handschrift/       Handschrift als zugeschnittene Bilder (Ausdruck/Bild darunter + Tinte)
+  for_claude/00_UEBERSICHT.md    Seitenliste + kurze Leseanleitung (en: 00_OVERVIEW.md)
+  for_claude/Sxx_<Titel>.md      kompakter Text je Seite (Formeln als LaTeX, Tabellen, OCR der Ausdrucke)
+  for_claude/alle_seiten.md      alle Seiten in einer Datei (en: all_pages.md)
+  for_claude/handschrift/        Handschrift als zugeschnittene Bilder (en: handwriting/)
+Sprache von Texten und Ordnernamen = Sprache des Nutzers (i18n.py).
 
 Idee: Text als Text (billig), Handschrift nur als kleine Bild-Ausschnitte statt ganzer Seiten.
 """
 import os
 import re
+
+from i18n import t, d
 import subprocess
 import tempfile
 from urllib.parse import quote
@@ -194,7 +197,7 @@ def build_crop_jobs(pg, clusters, out_dir, rel_dir):
             s = MAX_SIDE / max(x1 - x0, y1 - y0)
         W, H = max(8, int((x1 - x0) * s)), max(8, int((y1 - y0) * s))
         name = "S%02d_H%02d.png" % (pg["no"], k)
-        lines.append("CROP\t%s\t%d\t%d" % (os.path.join(out_dir, "fuer_claude", "handschrift", name), W, H))
+        lines.append("CROP\t%s\t%d\t%d" % (os.path.join(out_dir, d("claude"), d("handwriting"), name), W, H))
         best, best_ov = None, 0.0
         for e in bgs:
             ex0, ey0, ex1, ey1 = e["x"], e["y"], e["x"] + e["w"], e["y"] + e["h"]
@@ -230,8 +233,75 @@ def build_crop_jobs(pg, clusters, out_dir, rel_dir):
     return infos, lines
 
 
+def render_crops_pillow(job_lines_per_page, Image, ImageDraw):
+    """Gleiche Zeichenbefehle wie GDI+, aber mit Pillow (Windows, macOS, Linux)."""
+    SS = 2   # doppelt so gross zeichnen und verkleinern = weiche Kanten
+    cache = {}
+
+    def bg(path, w, h):
+        key = (path, w, h)
+        if key not in cache:
+            if len(cache) > 6:
+                cache.clear()
+            try:
+                with Image.open(path) as im:
+                    cache[key] = im.convert("RGB").resize((max(1, w), max(1, h)), Image.LANCZOS)
+            except Exception:
+                cache[key] = None
+        return cache[key]
+
+    ok = True
+    for lines in job_lines_per_page:
+        base = hl = pen = drw = hdrw = None
+        outp = None
+        for line in lines:
+            p = line.split("\t")
+            try:
+                if p[0] == "CROP":
+                    outp, W, H = p[1], int(p[2]), int(p[3])
+                    base = Image.new("RGB", (W * SS, H * SS), "white")
+                    hl = Image.new("RGBA", base.size, (0, 0, 0, 0))
+                    pen = Image.new("RGBA", base.size, (0, 0, 0, 0))
+                    drw, hdrw = ImageDraw.Draw(pen), ImageDraw.Draw(hl)
+                elif p[0] == "IMG":
+                    x, y, w, h = (float(v) * SS for v in p[2:6])
+                    im = bg(p[1], int(round(w)), int(round(h)))
+                    if im is not None:
+                        base.paste(im, (int(round(x)), int(round(y))))
+                elif p[0] == "S":
+                    r, g, b, a = (int(v) for v in p[1:5])
+                    w = max(1, int(round(float(p[5]) * SS)))
+                    is_hl = p[6] == "1"
+                    pts = [(float(p[i]) * SS, float(p[i + 1]) * SS) for i in range(7, len(p) - 1, 2)]
+                    d = hdrw if is_hl else drw
+                    col = (r, g, b, 255) if is_hl else (r, g, b, a)
+                    if len(pts) > 1:
+                        d.line(pts, fill=col, width=w, joint="curve")
+                    if not is_hl:   # runde Enden
+                        rr = w / 2.0
+                        for (px, py) in (pts[0], pts[-1]):
+                            d.ellipse((px - rr, py - rr, px + rr, py + rr), fill=col)
+                elif p[0] == "END":
+                    alpha = hl.getchannel("A").point(lambda v: v * 110 // 255)
+                    hl.putalpha(alpha)
+                    # Reihenfolge wie in OneNote: Ausdruck, darueber Textmarker, darueber Stift
+                    out = Image.alpha_composite(Image.alpha_composite(base.convert("RGBA"), hl), pen).convert("RGB")
+                    out = out.resize((out.width // SS, out.height // SS), Image.LANCZOS)
+                    out.save(outp, "PNG", compress_level=6)
+            except Exception:
+                ok = False
+    return ok
+
+
 def render_crops(job_lines_per_page, log):
-    if os.name != "nt" or not job_lines_per_page:
+    if not job_lines_per_page:
+        return False
+    try:
+        from PIL import Image, ImageDraw    # in den Installern enthalten
+        return render_crops_pillow(job_lines_per_page, Image, ImageDraw)
+    except ImportError:
+        pass
+    if os.name != "nt":
         return False
     tmp = tempfile.mkdtemp(prefix="onenote_ink_")
     cs = os.path.join(tmp, "inkcrop.cs")
@@ -330,16 +400,16 @@ class Writer:
             ind = "  " * b.get("level", 0)
             k = b["kind"]
             if k == "para":
-                t = self.segs(b["segs"]).strip()
-                if not t:
+                tx = self.segs(b["segs"]).strip()
+                if not tx:
                     continue
                 sid = (b.get("style_id") or "").lower()
                 if b.get("list"):
-                    L.append(ind + ("1. " if b["list"]["numbered"] else "- ") + t.replace("\n", "\n" + ind + "  "))
+                    L.append(ind + ("1. " if b["list"]["numbered"] else "- ") + tx.replace("\n", "\n" + ind + "  "))
                 elif re.fullmatch(r"h[1-6]", sid):
-                    L.append("#" * min(6, int(sid[1]) + 2) + " " + t)
+                    L.append("#" * min(6, int(sid[1]) + 2) + " " + tx)
                 else:
-                    L.append(ind + t)
+                    L.append(ind + tx)
             elif k == "table":
                 rows = [r for r in b["rows"] if any(self.cell(c) for c in r)]
                 if not rows:
@@ -356,23 +426,23 @@ class Writer:
             elif k == "image":
                 L.append(ind + self.image(b))
             elif k == "file":
-                L.append(ind + ("[Anhang: %s → ../%s]" % (b["name"], U(b["media"]["path"])) if b.get("media")
-                                else "[Anhang %s fehlt in der .one-Datei]" % b["name"]))
+                L.append(ind + ("[%s: %s → ../%s]" % (t("c_attach"), b["name"], U(b["media"]["path"])) if b.get("media")
+                                else t("c_attach_missing") % b["name"]))
         return "\n".join(L)
 
     def cell(self, c):
-        t = self.blocks(c["blocks"]).strip()
-        return " <br> ".join(x.strip() for x in t.split("\n") if x.strip()).replace("|", "\\|")
+        tx = self.blocks(c["blocks"]).strip()
+        return " <br> ".join(x.strip() for x in tx.split("\n") if x.strip()).replace("|", "\\|")
 
     def image(self, b):
         m = b.get("media") or {}
         name = b.get("filename") or ""
         if b.get("pdf"):
-            label = "Ausdruck %s S.%s" % (os.path.basename(b["pdf"]["path"]), b.get("printpage") or "?")
+            label = t("c_printout") % (os.path.basename(b["pdf"]["path"]), b.get("printpage") or "?")
         else:
-            label = "Bild" + ((" " + name) if name and not name.startswith("Unbenannt") else "")
+            label = t("c_image") + ((" " + name) if name and not name.startswith(("Unbenannt", "Untitled")) else "")
         if m.get("missing") or not m.get("path"):
-            s = "[%s – Bilddaten fehlen in der .one-Datei]" % label
+            s = t("c_missing") % label
         else:
             s = "[%s → ../%s]" % (label, U(m["path"]))
         if b.get("alt"):
@@ -381,7 +451,7 @@ class Writer:
             s += " Video: " + b["video"]
         if b.get("ocr"):
             ocr = " / ".join(x.strip() for x in b["ocr"].splitlines() if x.strip())
-            s += "\nOCR (OneNote, Formeln oft fehlerhaft): " + esc(ocr)
+            s += "\n" + t("c_ocr") + esc(ocr)
         return s
 
     def ink(self, info):
@@ -389,14 +459,14 @@ class Writer:
         e = info["on"]
         if e is not None:
             rel = (info["y"] - e["y"]) / (e["h"] or 1)
-            pos = "oben" if rel < 0.33 else ("Mitte" if rel < 0.66 else "unten")
-            what = ("Ausdruck %s S.%s" % (os.path.basename(e["pdf"]["path"]), e.get("printpage") or "?")) if e.get("pdf") \
-                else "Bild"
-            where = " · auf %s, %s" % (what, pos)
-        kind = "Markierung (Textmarker)" if info["only_hl"] else "Handschrift"
-        s = "✍ %s %s → %s%s · %d Striche" % (kind, info["name"][4:7], U(info["path"]), where, info["n"])
+            pos = t("c_top") if rel < 0.33 else (t("c_mid") if rel < 0.66 else t("c_bottom"))
+            what = (t("c_printout") % (os.path.basename(e["pdf"]["path"]), e.get("printpage") or "?")) if e.get("pdf") \
+                else t("c_image")
+            where = t("c_on") % (what, pos)
+        kind = t("c_hl") if info["only_hl"] else t("c_ink")
+        s = "✍ %s %s → %s%s · %d %s" % (kind, info["name"][4:7], U(info["path"]), where, info["n"], t("c_strokes"))
         if info["words"] and not info["only_hl"]:
-            s += "\n  OneNote-Erkennung (unsicher): " + esc(" ".join(info["words"]))
+            s += "\n  " + t("c_rec") + esc(" ".join(info["words"]))
         return s
 
     # ---------------- Hoehen schaetzen (1 Einheit = 1/2 Zoll = 36 pt), um Handschrift richtig einzuordnen
@@ -497,7 +567,7 @@ class Writer:
                 hl.append(i)
                 continue
             if hl:
-                L.append("✍ Textmarker-Markierungen: " + ", ".join("%s → %s" % (x["name"][4:7], U(x["path"])) for x in hl))
+                L.append(t("c_hls") + ", ".join("%s → %s" % (x["name"][4:7], U(x["path"])) for x in hl))
                 hl = []
             if i is not None:
                 L.append(self.ink(i))
@@ -505,16 +575,16 @@ class Writer:
 
     def page(self, pg, inks):
         E = self.E
-        L = ["# S%02d · %s" % (pg["no"], pg["title"] or "(ohne Titel)")]
-        meta = ["Ebene %d" % pg["level"]]
+        L = ["# S%02d · %s" % (pg["no"], pg["title"] or t("h_notitle"))]
+        meta = [t("c_level") % pg["level"]]
         if pg.get("title_date"):
             meta.append(pg["title_date"])
         elif pg.get("created"):
-            meta.append("erstellt " + E.fmt_dt(pg["created"]))
+            meta.append(t("h_created") + " " + E.fmt_dt(pg["created"]))
         if pg.get("modified"):
-            meta.append("geändert " + E.fmt_dt(pg["modified"]))
+            meta.append(t("h_modified") + " " + E.fmt_dt(pg["modified"]))
         if inks:
-            meta.append("%d Handschrift-Ausschnitte" % len(inks))
+            meta.append(t("c_crops") % len(inks))
         L.append(" · ".join(meta))
         L.append("")
         els = [e for e in E.reading_order(pg["elements"]) if not e.get("title")]
@@ -566,9 +636,9 @@ class Writer:
                 while n < len(us):
                     u = us[n]
                     if u[0] == "blk":
-                        t = self.blocks([u[2]]).strip()
-                        if t:
-                            L.append(t)
+                        tx = self.blocks([u[2]]).strip()
+                        if tx:
+                            L.append(tx)
                         last = n
                         n += 1
                     else:
@@ -578,10 +648,10 @@ class Writer:
                             n += 1
                             if (id(e), n - 1) in after_unit:
                                 break
-                        t = self.table_rows(tbl, idxs)
-                        if t:
+                        tx = self.table_rows(tbl, idxs)
+                        if tx:
                             L.append("")
-                            L.append(t)
+                            L.append(tx)
                             L.append("")
                         last = n - 1
                     if (id(e), last) in after_unit:
@@ -606,8 +676,8 @@ GUIDE = """Leseversion für Claude (token-sparsam). So lesen:
 
 
 def write_claude(E, pages, out_dir, section, log):
-    base = os.path.join(out_dir, "fuer_claude")
-    hdir = os.path.join(base, "handschrift")
+    base = os.path.join(out_dir, d("claude"))
+    hdir = os.path.join(base, d("handwriting"))
     if os.path.isdir(base):
         import shutil
         shutil.rmtree(base, ignore_errors=True)
@@ -621,7 +691,7 @@ def write_claude(E, pages, out_dir, section, log):
         if not pg.get("strokes"):
             continue
         cl = cluster_strokes(pg["strokes"])
-        infos, lines = build_crop_jobs(pg, cl, out_dir, "handschrift/")
+        infos, lines = build_crop_jobs(pg, cl, out_dir, d("handwriting") + "/")
         inks_per_page[pg["no"]] = infos
         jobs.append(lines)
     ok = render_crops(jobs, log)
@@ -631,7 +701,7 @@ def write_claude(E, pages, out_dir, section, log):
         ncrops += len(keep)
         inks_per_page[no] = keep
     w = Writer(E, pages, link_map)
-    allp = ["# %s – alle Seiten\n" % section]
+    allp = [t("c_all") % section]
     rows = []
     for pg in pages:
         inks = inks_per_page.get(pg["no"], [])
@@ -641,12 +711,12 @@ def write_claude(E, pages, out_dir, section, log):
         allp.append(txt)
         nimg = sum(1 for _ in E.iter_images(pg["elements"]))
         rows.append("| %d | %s%s | %s | %d | %d |" % (pg["no"], "  " * (pg["level"] - 1),
-                                                      esc(pg["title"] or "(ohne Titel)"), pg["claude_md"], nimg, len(inks)))
-    with open(os.path.join(base, "alles.md"), "w", encoding="utf-8") as fh:
+                                                      esc(pg["title"] or t("h_notitle")), pg["claude_md"], nimg, len(inks)))
+    with open(os.path.join(base, d("all")), "w", encoding="utf-8") as fh:
         fh.write("\n---\n\n".join(allp))
-    ov = ["# %s – Übersicht" % section, "", GUIDE,
-          "| Nr | Seite | Datei | Bilder | Handschrift-Ausschnitte |", "|---|---|---|---|---|"] + rows
-    with open(os.path.join(base, "00_UEBERSICHT.md"), "w", encoding="utf-8") as fh:
+    ov = [t("c_overview") % section, "", t("c_guide") % (d("images"), d("handwriting")),
+          t("c_table"), "|---|---|---|---|---|"] + rows
+    with open(os.path.join(base, d("overview")), "w", encoding="utf-8") as fh:
         fh.write("\n".join(ov) + "\n")
     if ncrops:
         from i18n import lang

@@ -16,7 +16,7 @@ import zipfile
 from i18n import t
 
 APP = "OneNote-Export"
-VERSION = "1.0"
+VERSION = "1.1"
 REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\OneNoteExport"
 TARGET = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "Programs", APP)
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)

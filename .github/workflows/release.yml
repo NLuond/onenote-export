@@ -1,0 +1,71 @@
+name: Build & Release
+
+# Baut die Installer fuer Windows, macOS und Linux.
+# Bei einem Tag v* (z. B. v1.1) wird daraus automatisch ein GitHub-Release mit allen Downloads.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: OneNote-Export-Setup.exe
+          - os: macos-latest
+            asset: OneNote-Export-macOS.dmg
+          - os: ubuntu-22.04
+            asset: OneNote-Export-Linux.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Tk (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y tk8.6 libtk8.6
+
+      - name: Build-Werkzeuge
+        run: python -m pip install -r build/requirements.txt
+
+      - name: Bauen
+        run: python build/build.py
+
+      - name: Funktionstest der gebauten App
+        run: python build/build.py --smoke
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: release/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Release erstellen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la assets
+          gh release create "${GITHUB_REF_NAME}" assets/* \
+            --title "OneNote-Export ${GITHUB_REF_NAME#v}" \
+            --notes-file build/release_notes.md

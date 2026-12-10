@@ -1,0 +1,5 @@
+# Nur zum Bauen der Installer noetig (Nutzer brauchen nichts davon).
+# Only needed to build the installers (end users need none of this).
+pyinstaller>=6.10
+pillow>=10
+pypdfium2>=4.30

@@ -48,4 +48,6 @@ for s, d in zip(sizes, imgs):
 open(sys.argv[1], "wb").write(out + b"".join(imgs))
 if len(sys.argv) > 2:
     open(sys.argv[2], "wb").write(png(64))   # Fenster-Icon fuer den Installer
+if len(sys.argv) > 3:
+    open(sys.argv[3], "wb").write(png(512))  # App-Icon fuer macOS / Linux
 print("ok")
