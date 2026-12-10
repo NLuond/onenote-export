@@ -66,6 +66,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -la assets
-          gh release create "${GITHUB_REF_NAME}" assets/* \
-            --title "OneNote-Export ${GITHUB_REF_NAME#v}" \
-            --notes-file build/release_notes.md
+          TAG="${GITHUB_REF_NAME}"
+          TITLE="OneNote-Export ${TAG#v}"
+          # bis zu 5 Versuche (GitHub-API antwortet gelegentlich mit HTTP 5xx)
+          for i in 1 2 3 4 5; do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" assets/* --clobber &&
+              gh release edit "$TAG" --draft=false --title "$TITLE" --notes-file build/release_notes.md && exit 0
+            else
+              gh release create "$TAG" assets/* --title "$TITLE" --notes-file build/release_notes.md && exit 0
+            fi
+            echo "Versuch $i fehlgeschlagen, neuer Versuch in 20 s"; sleep 20
+          done
+          exit 1
